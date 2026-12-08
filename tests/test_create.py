@@ -151,11 +151,18 @@ class TestSeasonality:
 
 
 class TestNoSeasonality:
-    def test_seasonality_false_raises(self, aphro_nc):
-        """seasonality=False doesn't create year/dayofyear_* vars, but the
-        function unconditionally selects them ‒ expect a KeyError."""
-        with pytest.raises(KeyError):
-            create_data_array("tave", aphro_nc, seasonality=False)
+    def test_only_variable_and_coordinate_channels(self, aphro_nc):
+        da = create_data_array("tave", aphro_nc, seasonality=False)
+        assert list(da["variable"].values) == ["tave", "lats", "lons"]
+
+    def test_matches_seasonal_channels_it_shares(self, aphro_nc):
+        plain = create_data_array("tave", aphro_nc, seasonality=False)
+        seasonal = create_data_array("tave", aphro_nc, seasonality=True)
+        for channel in ("tave", "lats", "lons"):
+            np.testing.assert_array_equal(
+                plain.sel(variable=channel).values,
+                seasonal.sel(variable=channel).values,
+            )
 
 
 # ── elevation tests ──────────────────────────────────────────────────────────

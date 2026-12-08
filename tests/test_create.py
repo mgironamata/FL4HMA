@@ -179,3 +179,32 @@ class TestElevation:
             "tave", aphro_nc, elevation_path=str(elev_nc), seasonality=True
         )
         assert not np.isnan(da.values).any()
+
+    def test_elevation_matched_by_coordinate_not_order(
+        self, aphro_nc, tave_da, tmp_path
+    ):
+        lat = tave_da.lat.values[::-1]
+        lon = tave_da.lon.values
+        elev = np.broadcast_to(lat[:, None], (len(lat), len(lon)))[None].astype(
+            np.float32
+        )
+        elev_nc = tmp_path / "elev_desc.nc"
+        xr.Dataset(
+            {"data": (("time", "lat", "lon"), elev)},
+            coords={"time": [0], "lat": lat, "lon": lon},
+        ).to_netcdf(elev_nc)
+
+        da = create_data_array(
+            "tave", aphro_nc, elevation_path=str(elev_nc), seasonality=True
+        )
+        got = da.sel(variable="elevation").isel(time=0).values
+        expected = np.broadcast_to(da.lat.values[:, None], got.shape)
+        np.testing.assert_allclose(got, expected)
+
+    def test_elevation_grid_must_cover_data_grid(self, aphro_nc, tave_da, tmp_path):
+        elev_nc = tmp_path / "elev_small.nc"
+        _make_elevation_nc(elev_nc, lat=tave_da.lat.values[1:], lon=tave_da.lon.values)
+        with pytest.raises(ValueError, match="elevation"):
+            create_data_array(
+                "tave", aphro_nc, elevation_path=str(elev_nc), seasonality=True
+            )

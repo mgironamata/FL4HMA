@@ -74,6 +74,17 @@ class AphroFlowerClient(NumPyClient):
         return metrics["loss"], self.num_examples, {"mse": metrics["mse"]}
 
 
+def _load_initial_parameters(
+    model: UNetCNN, initial_parameters: List[np.ndarray]
+) -> None:
+    try:
+        set_parameters(model, initial_parameters)
+    except (RuntimeError, ValueError) as err:
+        raise ValueError(
+            f"initial_parameters do not match the UNet architecture: {err}"
+        ) from err
+
+
 def get_evaluate_fn(
     test_loader: DataLoader,
     in_channels: int = 3,
@@ -118,8 +129,14 @@ def run_centralised(
     stride: int = 32,
     use_attention: bool = True,
     output_activation: Optional[str] = None,
+    initial_parameters: Optional[List[np.ndarray]] = None,
 ) -> Dict:
     """Train a single model on all data (centralised baseline).
+
+    ``initial_parameters`` (e.g. ERA5-pretrained weights, in
+    :func:`~fl4hma.training.training.get_parameters` order) replace the
+    random initialisation; they must match the UNet built from the other
+    arguments.
 
     Returns dict with ``model``, ``train_losses``, ``test_metrics``.
     """
@@ -148,7 +165,10 @@ def run_centralised(
         base_filters=base_filters,
         use_attention=use_attention,
         output_activation=output_activation,
-    ).to(device)
+    )
+    if initial_parameters is not None:
+        _load_initial_parameters(model, initial_parameters)
+    model = model.to(device)
 
     print("=" * 60)
     print("Centralised Training")
@@ -201,6 +221,7 @@ def run_federated(
     patch_size: int = 32,
     stride: int = 32,
     aggregation: Optional[AggregationConfig] = None,
+    initial_parameters: Optional[List[np.ndarray]] = None,
 ) -> Dict:
     """Run Flower simulation with per-country clients.
 
@@ -225,6 +246,11 @@ def run_federated(
     aggregation : AggregationConfig or None
         Server aggregation method (FedAvg, FedProx, FedAdam, FedYogi,
         FedAdagrad). Defaults to FedAvg.
+    initial_parameters : list of np.ndarray or None
+        Global model weights for round 1, e.g. from ERA5 pretraining (as
+        returned by :func:`~fl4hma.training.training.get_parameters`). Must
+        match the UNet built from ``in_channels``/``base_filters``. Defaults
+        to a random initialisation.
 
     Returns
     -------
@@ -288,6 +314,8 @@ def run_federated(
         out_channels=1,
         base_filters=base_filters,
     )
+    if initial_parameters is not None:
+        _load_initial_parameters(initial_model, initial_parameters)
     initial_params = fl.common.ndarrays_to_parameters(
         get_parameters(initial_model),
     )
@@ -361,5 +389,6 @@ def run_federated(
             "num_rounds": num_rounds,
             "local_epochs": local_epochs,
             "aggregation": aggregation.model_dump(),
+            "pretrained_init": initial_parameters is not None,
         },
     }

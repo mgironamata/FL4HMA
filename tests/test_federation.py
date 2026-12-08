@@ -84,6 +84,30 @@ class TestRunFederatedStrategy:
         assert strategy.min_fit_clients == 2
         assert strategy.fraction_evaluate == 0.0
 
+    def test_seeds_strategy_with_initial_parameters(self, tmp_path, captured):
+        from flwr.common import parameters_to_ndarrays
+
+        from fl4hma.models.unet import UNetCNN
+        from fl4hma.training.training import get_parameters
+
+        torch.manual_seed(123)
+        pretrained = get_parameters(
+            UNetCNN(in_channels=3, out_channels=1, base_filters=4)
+        )
+        run_federated(**_tiny_federated_inputs(tmp_path), initial_parameters=pretrained)
+        seeded = parameters_to_ndarrays(captured["strategy"].initial_parameters)
+        assert len(seeded) == len(pretrained)
+        for got, want in zip(seeded, pretrained):
+            np.testing.assert_array_equal(got, want)
+
+    def test_rejects_mismatched_initial_parameters(self, tmp_path, captured):
+        from fl4hma.models.unet import UNetCNN
+        from fl4hma.training.training import get_parameters
+
+        wrong = get_parameters(UNetCNN(in_channels=3, out_channels=1, base_filters=8))
+        with pytest.raises(ValueError, match="initial_parameters"):
+            run_federated(**_tiny_federated_inputs(tmp_path), initial_parameters=wrong)
+
 
 class TestClientProximalMu:
     @pytest.fixture
@@ -108,3 +132,48 @@ class TestClientProximalMu:
         client, calls = client
         client.fit(client.get_parameters({}), {})
         assert calls == [0.0]
+
+
+class TestRunCentralisedInit:
+    def _inputs(self, tmp_path):
+        inputs = _tiny_federated_inputs(tmp_path)
+        return dict(
+            da_train=inputs["da_train"],
+            da_test=inputs["da_test"],
+            input_mask_path=inputs["centralised_mask_path"],
+            output_mask_path=inputs["output_mask_path"],
+            num_epochs=1,
+            batch_size=2,
+            base_filters=4,
+        )
+
+    def test_starts_from_initial_parameters(self, tmp_path, monkeypatch):
+        from fl4hma.models.unet import UNetCNN
+        from fl4hma.training.training import get_parameters
+
+        torch.manual_seed(123)
+        pretrained = get_parameters(
+            UNetCNN(in_channels=3, out_channels=1, base_filters=4)
+        )
+        seen = {}
+
+        def fake_train(model, loader, epochs, lr):
+            seen["start"] = get_parameters(model)
+            return 0.0
+
+        monkeypatch.setattr(federation, "train_sparse_pixel", fake_train)
+        federation.run_centralised(
+            **self._inputs(tmp_path), initial_parameters=pretrained
+        )
+        for got, want in zip(seen["start"], pretrained):
+            np.testing.assert_array_equal(got, want)
+
+    def test_rejects_mismatched_initial_parameters(self, tmp_path):
+        from fl4hma.models.unet import UNetCNN
+        from fl4hma.training.training import get_parameters
+
+        wrong = get_parameters(UNetCNN(in_channels=3, out_channels=1, base_filters=8))
+        with pytest.raises(ValueError, match="initial_parameters"):
+            federation.run_centralised(
+                **self._inputs(tmp_path), initial_parameters=wrong
+            )

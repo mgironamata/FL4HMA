@@ -99,6 +99,9 @@ class StationPatchDataset(Dataset):
                 for j in range(0, self.lon_len - patch_size + 1, stride):
                     self.indices.append((t, i, j))
 
+        # Training crop origins; None = anywhere (see with_output_region)
+        self.allowed_origins: Optional[np.ndarray] = None
+
         # Input mask
         if input_mask_path is not None:
             self.station_mask = self._load_input_mask(input_mask_path)
@@ -204,6 +207,45 @@ class StationPatchDataset(Dataset):
         derived.station_mask = self._load_input_mask(input_mask_path)
         return derived
 
+    def with_output_region(self, region_mask_path: str) -> "StationPatchDataset":
+        """Return a dataset whose loss is restricted to a region of the output mask.
+
+        Used for federated clients that hold data only for their own region
+        (e.g. a country): the loss mask becomes ``region & output_mask``, the
+        fixed evaluation grid keeps only patches with at least one labelled
+        pixel, and :func:`training_patch_origins` draws training crops only
+        from origins whose patch overlaps the region. Data and input mask are
+        shared by reference.
+
+        Args:
+            region_mask_path: Path to a 2D ``(lat, lon)`` ``.npy`` mask.
+
+        Returns:
+            A new ``StationPatchDataset``; empty if the region has no labelled
+            pixel.
+
+        Raises:
+            ValueError: If the dataset has no output mask file or the region's
+                shape differs from the grid.
+        """
+        if not hasattr(self, "output_mask"):
+            raise ValueError("with_output_region requires an output mask file")
+        region = np.load(region_mask_path).astype(bool)
+        if region.shape != (self.lat_len, self.lon_len):
+            raise ValueError(
+                f"Region mask shape {region.shape} does not match the grid "
+                f"{(self.lat_len, self.lon_len)}"
+            )
+        output_mask = (region & self.output_mask.astype(bool)).astype(
+            self.output_mask.dtype
+        )
+        touches = _patch_overlap(output_mask.astype(bool), self.patch_size)
+        derived = copy.copy(self)
+        derived.output_mask = output_mask
+        derived.indices = [(t, i, j) for t, i, j in self.indices if touches[i, j]]
+        derived.allowed_origins = np.argwhere(touches)
+        return derived
+
     def _load_input_mask(self, input_mask_path: str) -> np.ndarray:
         mask = np.load(input_mask_path)
         if mask.ndim > 2:
@@ -232,6 +274,22 @@ class StationPatchDataset(Dataset):
             )
 
         return np.concatenate(daily_mask, axis=0)
+
+
+def _patch_overlap(mask: np.ndarray, patch_size: int) -> np.ndarray:
+    """For every valid patch origin ``(i, j)``, whether the patch touches ``mask``.
+
+    Args:
+        mask: 2D boolean mask.
+        patch_size: Patch edge length.
+
+    Returns:
+        Boolean array of shape ``(H - patch_size + 1, W - patch_size + 1)``.
+    """
+    c = np.pad(mask.astype(np.int64).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    p = patch_size
+    window = c[p:, p:] - c[:-p, p:] - c[p:, :-p] + c[:-p, :-p]
+    return window > 0
 
 
 @contextmanager
@@ -266,8 +324,15 @@ def training_patch_origins(loader: DataLoader) -> Iterator[None]:
     if not original:
         yield
         return
-    rows = torch.randint(dataset.lat_len - dataset.patch_size + 1, (len(original),))
-    cols = torch.randint(dataset.lon_len - dataset.patch_size + 1, (len(original),))
+    allowed = getattr(dataset, "allowed_origins", None)
+    if allowed is not None:
+        pick = torch.randint(len(allowed), (len(original),)).numpy()
+        rows, cols = torch.from_numpy(allowed[pick, 0]), torch.from_numpy(
+            allowed[pick, 1]
+        )
+    else:
+        rows = torch.randint(dataset.lat_len - dataset.patch_size + 1, (len(original),))
+        cols = torch.randint(dataset.lon_len - dataset.patch_size + 1, (len(original),))
     dataset.indices = [
         (time, row, col)
         for (time, _, _), row, col in zip(original, rows.tolist(), cols.tolist())
@@ -284,11 +349,12 @@ def build_country_datasets(
     output_mask_path: str,
     patch_size: int = 32,
     stride: int = 32,
+    client_output_masks: Optional[Dict[str, str]] = None,
 ) -> Dict[str, StationPatchDataset]:
     """Create one ``StationPatchDataset`` per country.
 
     The data array is normalised once and shared by every country dataset;
-    only the station (input) mask differs between them.
+    only the station (input) mask, and optionally the loss region, differ.
 
     Args:
         da: Data with dims (variable, time, lat, lon).
@@ -296,10 +362,21 @@ def build_country_datasets(
         output_mask_path: Path to the output (land) mask.
         patch_size: Patch edge length in pixels.
         stride: Patch stride in pixels.
+        client_output_masks: Optional ``{country_name: region_mask.npy}``.
+            If given, each client's loss is restricted to its region (see
+            :meth:`StationPatchDataset.with_output_region`); otherwise every
+            client is scored on the whole output mask.
 
     Returns:
         ``{country_name: dataset}`` in the order of ``country_masks``.
+
+    Raises:
+        ValueError: If ``client_output_masks`` lacks a country.
     """
+    if client_output_masks is not None:
+        missing = [c for c in country_masks if c not in client_output_masks]
+        if missing:
+            raise ValueError(f"client_output_masks has no region for {missing}")
     mask_paths = list(country_masks.values())
     if not mask_paths:
         return {}
@@ -310,7 +387,13 @@ def build_country_datasets(
         patch_size=patch_size,
         stride=stride,
     )
-    return {
+    datasets = {
         country: base if k == 0 else base.with_input_mask(mask_path)
         for k, (country, mask_path) in enumerate(country_masks.items())
     }
+    if client_output_masks is not None:
+        datasets = {
+            country: ds.with_output_region(client_output_masks[country])
+            for country, ds in datasets.items()
+        }
+    return datasets

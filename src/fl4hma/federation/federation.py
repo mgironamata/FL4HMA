@@ -222,6 +222,7 @@ def run_federated(
     stride: int = 32,
     aggregation: Optional[AggregationConfig] = None,
     initial_parameters: Optional[List[np.ndarray]] = None,
+    client_output_masks: Optional[Dict[str, str]] = None,
 ) -> Dict:
     """Run Flower simulation with per-country clients.
 
@@ -251,6 +252,12 @@ def run_federated(
         returned by :func:`~fl4hma.training.training.get_parameters`). Must
         match the UNet built from ``in_channels``/``base_filters``. Defaults
         to a random initialisation.
+    client_output_masks : dict or None
+        ``{country_name: region_mask.npy}``. If given, each client's loss and
+        training patches are restricted to its region (intersected with the
+        output mask), as a client only holds data for its own territory.
+        Clients whose region has no labelled pixel are dropped. Server
+        evaluation still uses the full output mask.
 
     Returns
     -------
@@ -260,8 +267,25 @@ def run_federated(
     np.random.seed(42)
     torch.manual_seed(42)
 
-    num_clients = len(country_masks)
-    country_names = list(country_masks.keys())
+    # --- Per-country training datasets ---
+    client_datasets = build_country_datasets(
+        da_train,
+        country_masks,
+        output_mask_path,
+        patch_size=patch_size,
+        stride=stride,
+        client_output_masks=client_output_masks,
+    )
+    dropped_clients = [name for name, ds in client_datasets.items() if len(ds) == 0]
+    for name in dropped_clients:
+        print(f"  Dropping client '{name}': no labelled pixel in its region")
+        del client_datasets[name]
+    if not client_datasets:
+        raise ValueError("No client has training data")
+    client_list = list(client_datasets.values())
+
+    num_clients = len(client_datasets)
+    country_names = list(client_datasets.keys())
 
     print("=" * 64)
     print("Federated Learning – Sparse Pixel APHRODITE (Flower)")
@@ -272,16 +296,6 @@ def run_federated(
     print(f"  Aggregation   : {aggregation}")
     print(f"  Device        : {DEVICE}")
     print()
-
-    # --- Per-country training datasets ---
-    client_datasets = build_country_datasets(
-        da_train,
-        country_masks,
-        output_mask_path,
-        patch_size=patch_size,
-        stride=stride,
-    )
-    client_list = list(client_datasets.values())
 
     for name, ds in client_datasets.items():
         print(f"  Client '{name}': {len(ds)} patches")
@@ -390,5 +404,7 @@ def run_federated(
             "local_epochs": local_epochs,
             "aggregation": aggregation.model_dump(),
             "pretrained_init": initial_parameters is not None,
+            "client_output_masks": client_output_masks is not None,
+            "dropped_clients": dropped_clients,
         },
     }

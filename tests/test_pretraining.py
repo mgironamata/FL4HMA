@@ -3,6 +3,7 @@ import pytest
 import torch
 from pydantic import ValidationError
 
+from fl4hma.data.torch_dataset import NormStats, StationPatchDataset
 from fl4hma.models.unet import UNetCNN
 from fl4hma.training.pretraining import (
     PretrainConfig,
@@ -12,6 +13,8 @@ from fl4hma.training.pretraining import (
 )
 from fl4hma.training.training import get_parameters
 from tests.test_datasets import make_dataarray
+
+STATS = NormStats(np.zeros(3), np.ones(3))
 
 
 def _mask(tmp_path, name, value=True, shape=(32, 32)):
@@ -23,6 +26,7 @@ def _mask(tmp_path, name, value=True, shape=(32, 32)):
 def _cfg(tmp_path, **overrides):
     base = dict(
         era5_path="era5.nc",
+        train_path="train.nc",
         val_path="val.nc",
         land_mask_path=_mask(tmp_path, "land"),
         val_input_mask_path=_mask(tmp_path, "stations"),
@@ -71,7 +75,9 @@ class TestRandomStations:
     def test_stations_only_on_land_and_loss_on_land(self, tmp_path):
         cfg = _cfg(tmp_path, station_density=0.5)
         land = _half_land(cfg)
-        ds = build_pretrain_dataset(make_dataarray(n_time=2, n_lat=32, n_lon=32), cfg)
+        ds = build_pretrain_dataset(
+            make_dataarray(n_time=2, n_lat=32, n_lon=32), cfg, STATS
+        )
         assert isinstance(ds, RandomStationPatchDataset)
         sparse_in, _, input_mask, output_mask = ds[0]
         visible = input_mask.bool().numpy()
@@ -83,27 +89,35 @@ class TestRandomStations:
     def test_visible_pixels_keep_their_values(self, tmp_path):
         cfg = _cfg(tmp_path, station_density=0.5)
         _half_land(cfg)
-        ds = build_pretrain_dataset(make_dataarray(n_time=2, n_lat=32, n_lon=32), cfg)
+        ds = build_pretrain_dataset(
+            make_dataarray(n_time=2, n_lat=32, n_lon=32), cfg, STATS
+        )
         sparse_in, target, input_mask, _ = ds[0]
         visible = input_mask.bool()
         torch.testing.assert_close(sparse_in[0][visible], target[0][visible])
 
     def test_locations_differ_between_samples_and_draws(self, tmp_path):
         cfg = _cfg(tmp_path, station_density=0.1)
-        ds = build_pretrain_dataset(make_dataarray(n_time=2, n_lat=32, n_lon=32), cfg)
+        ds = build_pretrain_dataset(
+            make_dataarray(n_time=2, n_lat=32, n_lon=32), cfg, STATS
+        )
         first = ds[0][2]
         assert not torch.equal(first, ds[0][2])
         assert not torch.equal(first, ds[1][2])
 
     def test_differ_within_a_batch(self, tmp_path):
         cfg = _cfg(tmp_path, station_density=0.1)
-        ds = build_pretrain_dataset(make_dataarray(n_time=4, n_lat=32, n_lon=32), cfg)
+        ds = build_pretrain_dataset(
+            make_dataarray(n_time=4, n_lat=32, n_lon=32), cfg, STATS
+        )
         _, _, masks, _ = next(iter(torch.utils.data.DataLoader(ds, batch_size=4)))
         assert len({m.numpy().tobytes() for m in masks}) == 4
 
     def test_density_matches_config(self, tmp_path):
         cfg = _cfg(tmp_path, station_density=0.05)
-        ds = build_pretrain_dataset(make_dataarray(n_time=2, n_lat=32, n_lon=32), cfg)
+        ds = build_pretrain_dataset(
+            make_dataarray(n_time=2, n_lat=32, n_lon=32), cfg, STATS
+        )
         frac = np.mean([ds[0][2].mean().item() for _ in range(200)])
         assert frac == pytest.approx(0.05, abs=0.01)
 
@@ -111,7 +125,7 @@ class TestRandomStations:
         cfg = _cfg(tmp_path, end_year=1997)
         da = make_dataarray(n_time=2, n_lat=32, n_lon=32)
         with pytest.raises(ValueError, match="after"):
-            build_pretrain_dataset(da, cfg)
+            build_pretrain_dataset(da, cfg, STATS)
 
 
 class TestPretrain:
@@ -120,8 +134,39 @@ class TestPretrain:
         da = make_dataarray(n_time=4, n_lat=32, n_lon=32)
         model = UNetCNN(in_channels=3, out_channels=1, base_filters=4)
         before = [p.copy() for p in get_parameters(model)]
-        history = pretrain(model, da, da, cfg)
+        history = pretrain(model, da, da, cfg, STATS)
         assert len(history["train_loss"]) == cfg.epochs
         assert len(history["val_rmse"]) == cfg.epochs
         after = get_parameters(model)
         assert any(not np.array_equal(a, b) for a, b in zip(before, after))
+
+
+class TestNormalisation:
+    def test_era5_and_validation_use_the_given_stats(self, tmp_path, monkeypatch):
+        cfg = _cfg(tmp_path, epochs=1)
+        stats = NormStats([5.0, 1.0, 2.0], [2.0, 3.0, 4.0])
+        built = []
+        original = StationPatchDataset.__init__
+
+        def spy(self, *args, **kwargs):
+            original(self, *args, **kwargs)
+            built.append(self)
+
+        monkeypatch.setattr(StationPatchDataset, "__init__", spy)
+        da = make_dataarray(n_time=2, n_lat=32, n_lon=32)
+        pretrain(
+            UNetCNN(in_channels=3, out_channels=1, base_filters=4), da, da, cfg, stats
+        )
+        assert len(built) == 2  # ERA5 training and APHRODITE validation
+        for ds in built:
+            assert ds.norm_stats is stats
+
+    def test_config_requires_train_path(self, tmp_path):
+        with pytest.raises(ValidationError, match="train_path"):
+            PretrainConfig(
+                era5_path="era5.nc",
+                val_path="val.nc",
+                land_mask_path="land.npy",
+                val_input_mask_path="stations.npy",
+                results_dir=str(tmp_path),
+            )

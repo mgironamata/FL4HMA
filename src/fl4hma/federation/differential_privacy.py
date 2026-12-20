@@ -36,6 +36,7 @@ from torch.func import functional_call, grad, vmap
 from torch.utils.data import DataLoader
 
 from fl4hma.data.torch_dataset import (
+    NormStats,
     StationPatchDataset,
     build_country_datasets,
     training_patch_origins,
@@ -712,12 +713,15 @@ def run_federated_dp(
     print()
 
     # --- Per-country training datasets ---
+    # Every dataset (clients and test) is scaled with the training-period stats.
+    norm_stats = NormStats.from_dataarray(da_train)
     client_datasets = build_country_datasets(
         da_train,
         country_masks,
         output_mask_path,
         patch_size=patch_size,
         stride=stride,
+        norm_stats=norm_stats,
     )
     client_list = list(client_datasets.values())
 
@@ -733,6 +737,7 @@ def run_federated_dp(
         output_mask_path=output_mask_path,
         patch_size=patch_size,
         stride=stride,
+        norm_stats=norm_stats,
     )
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
 

@@ -6,7 +6,11 @@ import pytest
 import torch
 import xarray as xr
 
-from fl4hma.data.torch_dataset import StationPatchDataset, build_country_datasets
+from fl4hma.data.torch_dataset import (
+    NormStats,
+    StationPatchDataset,
+    build_country_datasets,
+)
 
 
 def make_dataarray(n_vars=3, n_time=4, n_lat=64, n_lon=64):
@@ -112,6 +116,110 @@ class TestNormalization:
             normalize=False,
         )
         np.testing.assert_array_equal(ds.data, da.values.astype(np.float32))
+
+
+class TestNormStats:
+    def test_from_dataarray_matches_dataset_stats(self):
+        da = make_dataarray()
+        ds = StationPatchDataset(da, input_sparsity=0.5, output_sparsity=0.5)
+        stats = NormStats.from_dataarray(da)
+        np.testing.assert_allclose(stats.mean, ds.norm_stats.mean, rtol=1e-6)
+        np.testing.assert_allclose(stats.std, ds.norm_stats.std, rtol=1e-6)
+
+    def test_from_dataarray_applies_log_transform(self):
+        da = make_precip_dataarray()
+        stats = NormStats.from_dataarray(da, log_transform_channel=0, log_eps=1.0)
+        expected = np.log(da.values[0].astype(np.float32) + 1.0)
+        assert stats.mean[0] == pytest.approx(expected.mean(), rel=1e-5)
+        assert stats.mean[1] == pytest.approx(da.values[1].mean(), rel=1e-5, abs=1e-6)
+
+    def test_ignores_nan(self):
+        da = make_dataarray()
+        da[0, 0, 0, 0] = np.nan
+        stats = NormStats.from_dataarray(da)
+        assert np.isfinite(stats.mean).all() and np.isfinite(stats.std).all()
+
+    @pytest.mark.parametrize(
+        "mean, std",
+        [([0.0, 0.0], [1.0]), ([0.0], [0.0]), ([np.nan], [1.0])],
+    )
+    def test_rejects_invalid_stats(self, mean, std):
+        with pytest.raises(ValueError):
+            NormStats(mean, std)
+
+
+class TestGivenNormStats:
+    def test_uses_given_stats_not_its_own(self):
+        da = make_dataarray()
+        stats = NormStats([1.0, 2.0, 3.0], [2.0, 4.0, 8.0])
+        ds = StationPatchDataset(
+            da, input_sparsity=0.5, output_sparsity=0.5, norm_stats=stats
+        )
+        expected = (da.values - np.array([1.0, 2.0, 3.0])[:, None, None, None]) / (
+            np.array([2.0, 4.0, 8.0])[:, None, None, None]
+        )
+        np.testing.assert_allclose(ds.data, expected, rtol=1e-5, atol=1e-6)
+        assert ds.norm_stats is stats
+
+    def test_test_set_scaled_with_training_stats(self):
+        train = make_dataarray()
+        test = train + 10.0  # warmer period
+        train_ds = StationPatchDataset(train, input_sparsity=0.5, output_sparsity=0.5)
+        test_ds = StationPatchDataset(
+            test,
+            input_sparsity=0.5,
+            output_sparsity=0.5,
+            norm_stats=train_ds.norm_stats,
+        )
+        # The shift stays visible in normalised units instead of being removed
+        shift = 10.0 / train_ds.norm_stats.std
+        np.testing.assert_allclose(
+            test_ds.data.mean(axis=(1, 2, 3)) - train_ds.data.mean(axis=(1, 2, 3)),
+            shift,
+            rtol=1e-4,
+        )
+
+    def test_denormalise_uses_given_stats(self):
+        stats = NormStats([5.0, 0.0, 0.0], [2.0, 1.0, 1.0])
+        ds = StationPatchDataset(
+            make_dataarray(), input_sparsity=0.5, output_sparsity=0.5, norm_stats=stats
+        )
+        out = ds.denormalise(torch.tensor([0.0, 1.0]))
+        torch.testing.assert_close(out, torch.tensor([5.0, 7.0]))
+
+    def test_log_transform_applied_before_given_stats(self):
+        da = make_precip_dataarray()
+        stats = NormStats.from_dataarray(da, log_transform_channel=0)
+        own = StationPatchDataset(
+            da, input_sparsity=0.5, output_sparsity=0.5, log_transform_channel=0
+        )
+        given = StationPatchDataset(
+            da,
+            input_sparsity=0.5,
+            output_sparsity=0.5,
+            log_transform_channel=0,
+            norm_stats=stats,
+        )
+        np.testing.assert_allclose(given.data, own.data, rtol=1e-5, atol=1e-5)
+
+    def test_rejects_channel_mismatch(self):
+        with pytest.raises(ValueError, match="channels"):
+            StationPatchDataset(
+                make_dataarray(),
+                input_sparsity=0.5,
+                output_sparsity=0.5,
+                norm_stats=NormStats([0.0, 0.0], [1.0, 1.0]),
+            )
+
+    def test_rejects_stats_without_normalize(self):
+        with pytest.raises(ValueError, match="normalize"):
+            StationPatchDataset(
+                make_dataarray(),
+                input_sparsity=0.5,
+                output_sparsity=0.5,
+                normalize=False,
+                norm_stats=NormStats([0.0] * 3, [1.0] * 3),
+            )
 
 
 # ── indexing & length tests ───────────────────────────────────────────────────
@@ -535,6 +643,17 @@ class TestSharedData:
 
 
 class TestBuildCountryDatasets:
+    def test_passes_norm_stats_to_every_country(self, tmp_path):
+        paths = _save_masks(tmp_path, 3)
+        stats = NormStats([1.0, 2.0, 3.0], [2.0, 2.0, 2.0])
+        datasets = build_country_datasets(
+            make_dataarray(n_time=2),
+            {f"c{k}": p for k, p in enumerate(paths)},
+            output_mask_path=paths[0],
+            norm_stats=stats,
+        )
+        assert all(ds.norm_stats is stats for ds in datasets.values())
+
     def test_all_countries_share_one_array(self, tmp_path):
         paths = _save_masks(tmp_path, 3)
         datasets = build_country_datasets(

@@ -1,11 +1,82 @@
 import copy
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Dict, Iterator, Optional
 
 import numpy as np
 import torch
 import xarray as xr
 from torch.utils.data import DataLoader, Dataset, Subset
+
+
+@dataclass(frozen=True)
+class NormStats:
+    """Per-channel z-score statistics, shared by every dataset of an experiment.
+
+    Compute them once from the APHRODITE training period and pass them to every
+    dataset (training, validation, test, ERA5 pretraining), so a model always
+    sees inputs and targets on the same scale and predictions are denormalised
+    with the statistics the model was trained on.
+
+    Attributes:
+        mean: Channel means, shape ``(n_channels,)``.
+        std: Channel standard deviations (including the ``1e-6`` floor), shape
+            ``(n_channels,)``.
+    """
+
+    mean: np.ndarray
+    std: np.ndarray
+
+    def __post_init__(self) -> None:
+        mean = np.asarray(self.mean, dtype=np.float32).reshape(-1)
+        std = np.asarray(self.std, dtype=np.float32).reshape(-1)
+        if mean.shape != std.shape:
+            raise ValueError(f"mean {mean.shape} and std {std.shape} differ in shape")
+        if not (np.isfinite(mean).all() and np.isfinite(std).all()) or np.any(std <= 0):
+            raise ValueError("NormStats must be finite with positive std")
+        object.__setattr__(self, "mean", mean)
+        object.__setattr__(self, "std", std)
+
+    @property
+    def n_channels(self) -> int:
+        return self.mean.size
+
+    @classmethod
+    def from_dataarray(
+        cls,
+        dataarray: xr.DataArray,
+        log_transform_channel: Optional[int] = None,
+        log_eps: float = 1.0,
+    ) -> "NormStats":
+        """Compute statistics as :class:`StationPatchDataset` would on ``dataarray``.
+
+        Args:
+            dataarray: Data with dims ``(variable, time, lat, lon)``, normally
+                the APHRODITE training period.
+            log_transform_channel: Channel log-transformed before the
+                statistics, as in :class:`StationPatchDataset`.
+            log_eps: Epsilon of that log transform.
+
+        Returns:
+            The channel statistics.
+        """
+        data = dataarray.transpose("variable", "time", "lat", "lon").values
+        return cls._from_array(data.astype(np.float32), log_transform_channel, log_eps)
+
+    @classmethod
+    def _from_array(
+        cls,
+        data: np.ndarray,
+        log_transform_channel: Optional[int],
+        log_eps: float,
+    ) -> "NormStats":
+        means, stds = [], []
+        for channel, values in enumerate(data):
+            if channel == log_transform_channel:
+                values = np.log(values + log_eps)
+            means.append(np.nanmean(values))
+            stds.append(np.nanstd(values) + 1e-6)
+        return cls(np.array(means), np.array(stds))
 
 
 class StationPatchDataset(Dataset):
@@ -39,6 +110,11 @@ class StationPatchDataset(Dataset):
         Default 1.0 is appropriate for daily precipitation in mm.
     mask_start_year : int
         The first year covered by a 3D yearly mask (default 1998).
+    norm_stats : NormStats or None
+        Statistics to normalise with. Pass the training-period statistics to
+        every dataset of an experiment (see :class:`NormStats`). If None, they
+        are computed from ``dataarray`` itself, which is only right for the
+        training data.
     """
 
     def __init__(
@@ -55,6 +131,7 @@ class StationPatchDataset(Dataset):
         log_eps: float = 1.0,
         dtype: torch.dtype = torch.float32,
         mask_start_year: int = 1998,
+        norm_stats: Optional[NormStats] = None,
     ):
         assert set(dataarray.dims) == {
             "variable",
@@ -74,21 +151,36 @@ class StationPatchDataset(Dataset):
         self.log_eps = log_eps
 
         # Convert to numpy
-        self.data = dataarray.values.astype(np.float32)
+        self.data = dataarray.transpose("variable", "time", "lat", "lon").values.astype(
+            np.float32
+        )
+        n_channels = self.data.shape[0]
+
+        if norm_stats is not None:
+            if not normalize:
+                raise ValueError("norm_stats requires normalize=True")
+            if norm_stats.n_channels != n_channels:
+                raise ValueError(
+                    f"norm_stats has {norm_stats.n_channels} channels, "
+                    f"data has {n_channels}"
+                )
+        elif normalize:
+            norm_stats = NormStats._from_array(
+                self.data, log_transform_channel, log_eps
+            )
+        else:
+            norm_stats = NormStats(np.zeros(n_channels), np.ones(n_channels))
+        self.norm_stats = norm_stats
 
         if log_transform_channel is not None:
             self.data[log_transform_channel] = np.log(
                 self.data[log_transform_channel] + log_eps
             )
 
-        n_channels = self.data.shape[0]
+        self.mean = norm_stats.mean.reshape(n_channels, 1, 1, 1)
+        self.std = norm_stats.std.reshape(n_channels, 1, 1, 1)
         if normalize:
-            self.mean = np.nanmean(self.data, axis=(1, 2, 3), keepdims=True)
-            self.std = np.nanstd(self.data, axis=(1, 2, 3), keepdims=True) + 1e-6
             self.data = (self.data - self.mean) / self.std
-        else:
-            self.mean = np.zeros((n_channels, 1, 1, 1), dtype=np.float32)
-            self.std = np.ones((n_channels, 1, 1, 1), dtype=np.float32)
 
         self.channels, self.time_len, self.lat_len, self.lon_len = self.data.shape
 
@@ -350,6 +442,7 @@ def build_country_datasets(
     patch_size: int = 32,
     stride: int = 32,
     client_output_masks: Optional[Dict[str, str]] = None,
+    norm_stats: Optional[NormStats] = None,
 ) -> Dict[str, StationPatchDataset]:
     """Create one ``StationPatchDataset`` per country.
 
@@ -366,6 +459,7 @@ def build_country_datasets(
             If given, each client's loss is restricted to its region (see
             :meth:`StationPatchDataset.with_output_region`); otherwise every
             client is scored on the whole output mask.
+        norm_stats: Normalisation statistics; if None, computed from ``da``.
 
     Returns:
         ``{country_name: dataset}`` in the order of ``country_masks``.
@@ -386,6 +480,7 @@ def build_country_datasets(
         output_mask_path=output_mask_path,
         patch_size=patch_size,
         stride=stride,
+        norm_stats=norm_stats,
     )
     datasets = {
         country: base if k == 0 else base.with_input_mask(mask_path)

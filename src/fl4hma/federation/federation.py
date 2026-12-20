@@ -10,7 +10,11 @@ import xarray as xr
 from flwr.client import NumPyClient
 from torch.utils.data import DataLoader
 
-from fl4hma.data.torch_dataset import StationPatchDataset, build_country_datasets
+from fl4hma.data.torch_dataset import (
+    NormStats,
+    StationPatchDataset,
+    build_country_datasets,
+)
 from fl4hma.federation.simulation import run_ray_simulation
 from fl4hma.federation.strategies import AggregationConfig, build_strategy
 from fl4hma.models.unet import UNetCNN
@@ -155,6 +159,7 @@ def run_centralised(
         output_mask_path=output_mask_path,
         patch_size=patch_size,
         stride=stride,
+        norm_stats=train_ds.norm_stats,
     )
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
@@ -268,6 +273,8 @@ def run_federated(
     torch.manual_seed(42)
 
     # --- Per-country training datasets ---
+    # Every dataset (clients and test) is scaled with the training-period stats.
+    norm_stats = NormStats.from_dataarray(da_train)
     client_datasets = build_country_datasets(
         da_train,
         country_masks,
@@ -275,6 +282,7 @@ def run_federated(
         patch_size=patch_size,
         stride=stride,
         client_output_masks=client_output_masks,
+        norm_stats=norm_stats,
     )
     dropped_clients = [name for name, ds in client_datasets.items() if len(ds) == 0]
     for name in dropped_clients:
@@ -309,6 +317,7 @@ def run_federated(
         output_mask_path=output_mask_path,
         patch_size=patch_size,
         stride=stride,
+        norm_stats=norm_stats,
     )
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
 

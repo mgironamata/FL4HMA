@@ -151,7 +151,9 @@ def compare_models(
 
     Args:
         models: Models including the ``centralised`` RMSE reference.
-        dataset: Dataset with fixed input and output masks.
+        dataset: Dataset with fixed input and output masks, built with the
+            training-period ``norm_stats`` the models were trained with;
+            predictions and observations are denormalised with them.
         batch_size: Inference batch size.
         device: Inference device; defaults to CPU.
 

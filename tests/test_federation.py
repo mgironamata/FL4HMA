@@ -177,3 +177,63 @@ class TestRunCentralisedInit:
             federation.run_centralised(
                 **self._inputs(tmp_path), initial_parameters=wrong
             )
+
+
+class TestTestSetScaling:
+    """The test set is scaled with the training-period statistics."""
+
+    @staticmethod
+    def _inputs(tmp_path):
+        inputs = _tiny_federated_inputs(tmp_path)
+        inputs["da_test"] = inputs["da_train"] + 10.0  # different climate
+        return inputs
+
+    def test_centralised(self, tmp_path, monkeypatch):
+        inputs = self._inputs(tmp_path)
+        seen = {}
+
+        def fake_train(model, loader, epochs, lr):
+            seen["train"] = loader.dataset.norm_stats
+            return 0.0
+
+        def fake_evaluate(model, loader):
+            seen["test"] = loader.dataset.norm_stats
+            return {"loss": 0.0, "mse": 0.0, "rmse": 0.0}
+
+        monkeypatch.setattr(federation, "train_sparse_pixel", fake_train)
+        monkeypatch.setattr(federation, "evaluate_sparse_pixel", fake_evaluate)
+        federation.run_centralised(
+            da_train=inputs["da_train"],
+            da_test=inputs["da_test"],
+            input_mask_path=inputs["centralised_mask_path"],
+            output_mask_path=inputs["output_mask_path"],
+            num_epochs=1,
+            batch_size=2,
+            base_filters=4,
+        )
+        assert seen["test"] is seen["train"]
+
+    def test_federated(self, tmp_path, monkeypatch):
+        built = []
+
+        class Recording(federation.StationPatchDataset):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                built.append(self)
+
+        seen = {}
+
+        def fake_simulation(client_list, build_client, num_rounds, strategy):
+            seen["clients"] = client_list
+            return History()
+
+        monkeypatch.setattr(federation, "StationPatchDataset", Recording)
+        monkeypatch.setattr(federation, "run_ray_simulation", fake_simulation)
+        inputs = self._inputs(tmp_path)
+        run_federated(**inputs)
+
+        (test_ds,) = built
+        expected = federation.NormStats.from_dataarray(inputs["da_train"])
+        for ds in [test_ds, *seen["clients"]]:
+            np.testing.assert_allclose(ds.norm_stats.mean, expected.mean)
+            np.testing.assert_allclose(ds.norm_stats.std, expected.std)

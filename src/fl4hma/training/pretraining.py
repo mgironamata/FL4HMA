@@ -6,7 +6,7 @@ import xarray as xr
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from torch.utils.data import DataLoader
 
-from fl4hma.data.torch_dataset import StationPatchDataset
+from fl4hma.data.torch_dataset import NormStats, StationPatchDataset
 from fl4hma.training.training import evaluate_sparse_pixel, train_sparse_pixel
 
 VALIDATION_START_YEAR = 2008
@@ -16,11 +16,15 @@ class PretrainConfig(BaseModel):
     """Server-side ERA5 pretraining settings, for any APHRODITE variable.
 
     The model and patch settings must match the later fine-tuning run so the
-    pretrained weights can seed it.
+    pretrained weights can seed it. So must the normalisation: ERA5 and the
+    validation data are scaled with the statistics of the APHRODITE training
+    period (``train_path``), which the fine-tuning runs use too.
 
     Attributes:
         era5_path: Daily ERA5 NetCDF on the APHRODITE grid, holding
             ``variable`` (see :mod:`fl4hma.data.era5`).
+        train_path: APHRODITE training NetCDF of the fine-tuning runs; only
+            its normalisation statistics are used.
         val_path: APHRODITE validation NetCDF (2008-2011), used only to
             report skill on the downstream task after each epoch.
         land_mask_path: 2D land-sea mask for ``variable``; the loss is
@@ -42,6 +46,7 @@ class PretrainConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     era5_path: str
+    train_path: str
     val_path: str
     land_mask_path: str
     val_input_mask_path: str
@@ -119,13 +124,14 @@ class RandomStationPatchDataset(StationPatchDataset):
 
 
 def build_pretrain_dataset(
-    da: xr.DataArray, cfg: PretrainConfig
+    da: xr.DataArray, cfg: PretrainConfig, norm_stats: NormStats
 ) -> RandomStationPatchDataset:
     """Build the ERA5 pretraining dataset with random station locations.
 
     Args:
         da: ERA5 data with dims ``(variable, time, lat, lon)``.
         cfg: Pretraining settings.
+        norm_stats: APHRODITE training-period statistics to scale ERA5 with.
 
     Returns:
         Dataset with fresh random land stations per sample and the loss on
@@ -146,6 +152,7 @@ def build_pretrain_dataset(
         density=cfg.station_density,
         patch_size=cfg.patch_size,
         stride=cfg.stride,
+        norm_stats=norm_stats,
     )
 
 
@@ -154,6 +161,7 @@ def pretrain(
     da_era5: xr.DataArray,
     da_val: xr.DataArray,
     cfg: PretrainConfig,
+    norm_stats: NormStats,
 ) -> Dict[str, List[float]]:
     """Train ``model`` in place on ERA5 and report APHRODITE validation skill.
 
@@ -162,13 +170,16 @@ def pretrain(
         da_era5: ERA5 pretraining data.
         da_val: APHRODITE validation data.
         cfg: Pretraining settings.
+        norm_stats: APHRODITE training-period statistics
+            (``NormStats.from_dataarray`` of ``cfg.train_path``), used for
+            both ERA5 and validation data.
 
     Returns:
         Per-epoch ``train_loss``, ``val_mse`` and ``val_rmse`` (normalised
         units, comparable with the federated server evaluation).
     """
     train_loader = DataLoader(
-        build_pretrain_dataset(da_era5, cfg),
+        build_pretrain_dataset(da_era5, cfg, norm_stats),
         batch_size=cfg.batch_size,
         shuffle=True,
     )
@@ -178,6 +189,7 @@ def pretrain(
         output_mask_path=cfg.land_mask_path,
         patch_size=cfg.patch_size,
         stride=cfg.stride,
+        norm_stats=norm_stats,
     )
     val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False)
 

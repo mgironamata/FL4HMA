@@ -187,8 +187,10 @@ def run_centralised(
     train_losses = []
     test_metrics_history = []
 
+    # One optimizer for the whole run, so Adam's state carries across epochs
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     for epoch in range(num_epochs):
-        loss = train_sparse_pixel(model, train_loader, epochs=1, lr=lr)
+        loss = train_sparse_pixel(model, train_loader, optimizer=optimizer)
         test_met = evaluate_sparse_pixel(model, test_loader)
         train_losses.append(loss)
         test_metrics_history.append(test_met)

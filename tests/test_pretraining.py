@@ -170,3 +170,22 @@ class TestNormalisation:
                 val_input_mask_path="stations.npy",
                 results_dir=str(tmp_path),
             )
+
+
+def test_pretrain_keeps_one_optimizer_across_epochs(tmp_path, monkeypatch):
+    from fl4hma.training import pretraining
+
+    cfg = _cfg(tmp_path, epochs=3, lr=0.01)
+    optimizers = []
+
+    def fake_train(model, loader, optimizer=None, **kwargs):
+        optimizers.append(optimizer)
+        return 0.0
+
+    monkeypatch.setattr(pretraining, "train_sparse_pixel", fake_train)
+    da = make_dataarray(n_time=2, n_lat=32, n_lon=32)
+    pretrain(UNetCNN(in_channels=3, out_channels=1, base_filters=4), da, da, cfg, STATS)
+    assert len(optimizers) == 3
+    assert optimizers[0] is not None
+    assert all(opt is optimizers[0] for opt in optimizers)
+    assert optimizers[0].param_groups[0]["lr"] == 0.01

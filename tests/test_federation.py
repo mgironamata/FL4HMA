@@ -157,7 +157,7 @@ class TestRunCentralisedInit:
         )
         seen = {}
 
-        def fake_train(model, loader, epochs, lr):
+        def fake_train(model, loader, **kwargs):
             seen["start"] = get_parameters(model)
             return 0.0
 
@@ -192,7 +192,7 @@ class TestTestSetScaling:
         inputs = self._inputs(tmp_path)
         seen = {}
 
-        def fake_train(model, loader, epochs, lr):
+        def fake_train(model, loader, **kwargs):
             seen["train"] = loader.dataset.norm_stats
             return 0.0
 
@@ -237,3 +237,28 @@ class TestTestSetScaling:
         for ds in [test_ds, *seen["clients"]]:
             np.testing.assert_allclose(ds.norm_stats.mean, expected.mean)
             np.testing.assert_allclose(ds.norm_stats.std, expected.std)
+
+
+def test_run_centralised_keeps_one_optimizer_across_epochs(tmp_path, monkeypatch):
+    inputs = _tiny_federated_inputs(tmp_path)
+    optimizers = []
+
+    def fake_train(model, loader, optimizer=None, **kwargs):
+        optimizers.append(optimizer)
+        return 0.0
+
+    monkeypatch.setattr(federation, "train_sparse_pixel", fake_train)
+    federation.run_centralised(
+        da_train=inputs["da_train"],
+        da_test=inputs["da_test"],
+        input_mask_path=inputs["centralised_mask_path"],
+        output_mask_path=inputs["output_mask_path"],
+        num_epochs=3,
+        batch_size=2,
+        base_filters=4,
+        lr=0.01,
+    )
+    assert len(optimizers) == 3
+    assert optimizers[0] is not None
+    assert all(opt is optimizers[0] for opt in optimizers)
+    assert optimizers[0].param_groups[0]["lr"] == 0.01

@@ -214,3 +214,44 @@ class TestProximalTerm:
                 make_regression_loader(),
                 proximal_mu=-1.0,
             )
+
+
+class TestOptimizerReuse:
+    def _model(self):
+        torch.manual_seed(0)
+        return nn.Conv2d(3, 1, kernel_size=1)
+
+    def test_shared_optimizer_matches_one_continuous_run(self):
+        continuous = self._model()
+        train_sparse_pixel(continuous, make_regression_loader(), epochs=2, lr=0.05)
+
+        split = self._model()
+        optimizer = torch.optim.Adam(split.parameters(), lr=0.05)
+        for _ in range(2):
+            train_sparse_pixel(split, make_regression_loader(), optimizer=optimizer)
+
+        for a, b in zip(continuous.parameters(), split.parameters()):
+            torch.testing.assert_close(a, b)
+
+    def test_without_optimizer_each_call_restarts_adam(self):
+        continuous = self._model()
+        train_sparse_pixel(continuous, make_regression_loader(), epochs=2, lr=0.05)
+
+        restarted = self._model()
+        for _ in range(2):
+            train_sparse_pixel(restarted, make_regression_loader(), lr=0.05)
+
+        assert any(
+            not torch.allclose(a, b)
+            for a, b in zip(continuous.parameters(), restarted.parameters())
+        )
+
+    def test_uses_the_given_optimizer(self):
+        model = self._model()
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+        before = [p.detach().clone() for p in model.parameters()]
+        train_sparse_pixel(
+            model, make_regression_loader(), lr=0.05, optimizer=optimizer
+        )
+        for a, b in zip(before, model.parameters()):
+            torch.testing.assert_close(a, b.detach())

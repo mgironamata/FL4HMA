@@ -123,7 +123,7 @@ def create_data_array(
 
     if elevation_path is not None:
         elev_ds = xr.open_dataset(elevation_path)
-        elev_da = elev_ds.data.transpose("time", "lat", "lon")
+        elev_da = _align_elevation(elev_ds.data, da.lat.values, da.lon.values)
         elev_arr = np.tile(elev_da.values, (da.time.size, 1, 1))
         new_elev_da = xr.DataArray(
             elev_arr,
@@ -134,3 +134,30 @@ def create_data_array(
         da = xr.concat([da, new_elev_da], dim="variable")
 
     return da
+
+
+def _align_elevation(
+    elev: xr.DataArray, lat: np.ndarray, lon: np.ndarray, tol: float = 1e-4
+) -> xr.DataArray:
+    """Select elevation on the data grid by coordinate, not by array order.
+
+    The elevation file may store latitude descending while APHRODITE stores
+    it ascending, so copying raw values would flip the field north-south.
+
+    Args:
+        elev: Elevation with dims ``time``, ``lat``, ``lon`` (any order).
+        lat: Data latitudes.
+        lon: Data longitudes.
+        tol: Coordinate matching tolerance in degrees.
+
+    Returns:
+        Elevation with dims ``(time, lat, lon)`` on exactly ``lat``/``lon``.
+
+    Raises:
+        ValueError: If any data grid point has no elevation value.
+    """
+    try:
+        out = elev.sel(lat=lat, lon=lon, method="nearest", tolerance=tol)
+    except KeyError as err:
+        raise ValueError(f"elevation grid does not cover the data grid: {err}") from err
+    return out.assign_coords(lat=lat, lon=lon).transpose("time", "lat", "lon")

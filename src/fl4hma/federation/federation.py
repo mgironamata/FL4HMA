@@ -10,7 +10,11 @@ import xarray as xr
 from flwr.client import NumPyClient
 from torch.utils.data import DataLoader
 
-from fl4hma.data.torch_dataset import StationPatchDataset, build_country_datasets
+from fl4hma.data.torch_dataset import (
+    NormStats,
+    StationPatchDataset,
+    build_country_datasets,
+)
 from fl4hma.federation.simulation import run_ray_simulation
 from fl4hma.federation.strategies import AggregationConfig, build_strategy
 from fl4hma.models.unet import UNetCNN
@@ -74,6 +78,17 @@ class AphroFlowerClient(NumPyClient):
         return metrics["loss"], self.num_examples, {"mse": metrics["mse"]}
 
 
+def _load_initial_parameters(
+    model: UNetCNN, initial_parameters: List[np.ndarray]
+) -> None:
+    try:
+        set_parameters(model, initial_parameters)
+    except (RuntimeError, ValueError) as err:
+        raise ValueError(
+            f"initial_parameters do not match the UNet architecture: {err}"
+        ) from err
+
+
 def get_evaluate_fn(
     test_loader: DataLoader,
     in_channels: int = 3,
@@ -118,8 +133,14 @@ def run_centralised(
     stride: int = 32,
     use_attention: bool = True,
     output_activation: Optional[str] = None,
+    initial_parameters: Optional[List[np.ndarray]] = None,
 ) -> Dict:
     """Train a single model on all data (centralised baseline).
+
+    ``initial_parameters`` (e.g. ERA5-pretrained weights, in
+    :func:`~fl4hma.training.training.get_parameters` order) replace the
+    random initialisation; they must match the UNet built from the other
+    arguments.
 
     Returns dict with ``model``, ``train_losses``, ``test_metrics``.
     """
@@ -138,6 +159,7 @@ def run_centralised(
         output_mask_path=output_mask_path,
         patch_size=patch_size,
         stride=stride,
+        norm_stats=train_ds.norm_stats,
     )
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
@@ -148,7 +170,10 @@ def run_centralised(
         base_filters=base_filters,
         use_attention=use_attention,
         output_activation=output_activation,
-    ).to(device)
+    )
+    if initial_parameters is not None:
+        _load_initial_parameters(model, initial_parameters)
+    model = model.to(device)
 
     print("=" * 60)
     print("Centralised Training")
@@ -162,8 +187,10 @@ def run_centralised(
     train_losses = []
     test_metrics_history = []
 
+    # One optimizer for the whole run, so Adam's state carries across epochs
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     for epoch in range(num_epochs):
-        loss = train_sparse_pixel(model, train_loader, epochs=1, lr=lr)
+        loss = train_sparse_pixel(model, train_loader, optimizer=optimizer)
         test_met = evaluate_sparse_pixel(model, test_loader)
         train_losses.append(loss)
         test_metrics_history.append(test_met)
@@ -201,6 +228,8 @@ def run_federated(
     patch_size: int = 32,
     stride: int = 32,
     aggregation: Optional[AggregationConfig] = None,
+    initial_parameters: Optional[List[np.ndarray]] = None,
+    client_output_masks: Optional[Dict[str, str]] = None,
 ) -> Dict:
     """Run Flower simulation with per-country clients.
 
@@ -225,6 +254,17 @@ def run_federated(
     aggregation : AggregationConfig or None
         Server aggregation method (FedAvg, FedProx, FedAdam, FedYogi,
         FedAdagrad). Defaults to FedAvg.
+    initial_parameters : list of np.ndarray or None
+        Global model weights for round 1, e.g. from ERA5 pretraining (as
+        returned by :func:`~fl4hma.training.training.get_parameters`). Must
+        match the UNet built from ``in_channels``/``base_filters``. Defaults
+        to a random initialisation.
+    client_output_masks : dict or None
+        ``{country_name: region_mask.npy}``. If given, each client's loss and
+        training patches are restricted to its region (intersected with the
+        output mask), as a client only holds data for its own territory.
+        Clients whose region has no labelled pixel are dropped. Server
+        evaluation still uses the full output mask.
 
     Returns
     -------
@@ -234,8 +274,28 @@ def run_federated(
     np.random.seed(42)
     torch.manual_seed(42)
 
-    num_clients = len(country_masks)
-    country_names = list(country_masks.keys())
+    # --- Per-country training datasets ---
+    # Every dataset (clients and test) is scaled with the training-period stats.
+    norm_stats = NormStats.from_dataarray(da_train)
+    client_datasets = build_country_datasets(
+        da_train,
+        country_masks,
+        output_mask_path,
+        patch_size=patch_size,
+        stride=stride,
+        client_output_masks=client_output_masks,
+        norm_stats=norm_stats,
+    )
+    dropped_clients = [name for name, ds in client_datasets.items() if len(ds) == 0]
+    for name in dropped_clients:
+        print(f"  Dropping client '{name}': no labelled pixel in its region")
+        del client_datasets[name]
+    if not client_datasets:
+        raise ValueError("No client has training data")
+    client_list = list(client_datasets.values())
+
+    num_clients = len(client_datasets)
+    country_names = list(client_datasets.keys())
 
     print("=" * 64)
     print("Federated Learning – Sparse Pixel APHRODITE (Flower)")
@@ -246,16 +306,6 @@ def run_federated(
     print(f"  Aggregation   : {aggregation}")
     print(f"  Device        : {DEVICE}")
     print()
-
-    # --- Per-country training datasets ---
-    client_datasets = build_country_datasets(
-        da_train,
-        country_masks,
-        output_mask_path,
-        patch_size=patch_size,
-        stride=stride,
-    )
-    client_list = list(client_datasets.values())
 
     for name, ds in client_datasets.items():
         print(f"  Client '{name}': {len(ds)} patches")
@@ -269,6 +319,7 @@ def run_federated(
         output_mask_path=output_mask_path,
         patch_size=patch_size,
         stride=stride,
+        norm_stats=norm_stats,
     )
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
 
@@ -288,6 +339,8 @@ def run_federated(
         out_channels=1,
         base_filters=base_filters,
     )
+    if initial_parameters is not None:
+        _load_initial_parameters(initial_model, initial_parameters)
     initial_params = fl.common.ndarrays_to_parameters(
         get_parameters(initial_model),
     )
@@ -361,5 +414,8 @@ def run_federated(
             "num_rounds": num_rounds,
             "local_epochs": local_epochs,
             "aggregation": aggregation.model_dump(),
+            "pretrained_init": initial_parameters is not None,
+            "client_output_masks": client_output_masks is not None,
+            "dropped_clients": dropped_clients,
         },
     }

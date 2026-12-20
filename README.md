@@ -52,12 +52,10 @@ pip install -e ".[dev]"       # Adds pytest, black, flake8
 FL4HMA/
 ├── src/fl4hma/             # Main package (src layout)
 │   ├── core/
-│   │   ├── config.py       # ExperimentConfig dataclass
-│   │   └── runner.py       # ExperimentRunner (full experiment suite)
+│   │   └── config.py       # ExperimentConfig dataclass
 │   ├── data/
 │   │   ├── create.py       # APHRODITE NetCDF → xarray loader
 │   │   ├── data.py         # load_aphro_data, build_country_datasets
-│   │   ├── masks.py        # MaskManager with shape validation
 │   │   ├── masks2.py       # Mask generation (random split, country boundaries)
 │   │   └── torch_dataset.py  # StationPatchDataset (sparse pixel patches)
 │   ├── federation/
@@ -125,21 +123,6 @@ dp_results = run_federated_dp(
     num_rounds=10,
 )
 print(f"Final MSE: {dp_results['final_mse']:.4f}, ε = {dp_results['global_epsilon']:.2f}")
-```
-
-### Full Experiment Suite
-
-```python
-from fl4hma.utils.config import ExperimentConfig
-from fl4hma.utils.runner import ExperimentRunner
-
-cfg = ExperimentConfig(
-    countries=["nepal", "india", "china"],
-    num_rounds=10,
-    n_clients=5,
-)
-runner = ExperimentRunner(cfg)
-runner.run_all()
 ```
 
 ## Examples

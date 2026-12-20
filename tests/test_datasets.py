@@ -9,7 +9,10 @@ import xarray as xr
 from fl4hma.data.torch_dataset import (
     NormStats,
     StationPatchDataset,
+    _crop,
+    _patch_starts,
     build_country_datasets,
+    training_patch_origins,
 )
 
 
@@ -686,3 +689,188 @@ class TestBuildCountryDatasets:
         size_one = len(pickle.dumps(list(one.values())))
         size_four = len(pickle.dumps(list(four.values())))
         assert size_four < 1.5 * size_one
+
+
+# ── edge coverage of the fixed patch grid ────────────────────────────────────
+
+
+class TestPatchGridCoverage:
+    @pytest.mark.parametrize(
+        "length, patch, stride, expected",
+        [
+            (80, 32, 32, [0, 32, 48]),
+            (64, 32, 32, [0, 32]),
+            (180, 32, 16, list(range(0, 145, 16)) + [148]),
+            (32, 32, 16, [0]),
+            (20, 32, 16, []),
+        ],
+    )
+    def test_patch_starts_end_flush_with_edge(self, length, patch, stride, expected):
+        assert _patch_starts(length, patch, stride) == expected
+
+    @staticmethod
+    def _dataset(tmp_path, n_lat, n_lon, patch, stride, n_time=2):
+        path = tmp_path / "mask.npy"
+        np.save(path, np.ones((n_lat, n_lon), dtype=bool))
+        return StationPatchDataset(
+            make_dataarray(n_time=n_time, n_lat=n_lat, n_lon=n_lon),
+            input_mask_path=str(path),
+            output_mask_path=str(path),
+            patch_size=patch,
+            stride=stride,
+        )
+
+    @pytest.mark.parametrize("stride", [8, 6, 5])
+    def test_grid_scores_every_pixel_exactly_once_per_day(self, tmp_path, stride):
+        ds = self._dataset(tmp_path, n_lat=20, n_lon=27, patch=8, stride=stride)
+        for day in range(ds.time_len):
+            scored = np.zeros((20, 27), dtype=int)
+            for k, (t, i, j) in enumerate(ds.indices):
+                if t == day:
+                    scored[i : i + 8, j : j + 8] += ds[k][3].numpy().astype(int)
+            np.testing.assert_array_equal(scored, 1)
+
+    def test_pixel_scored_by_patch_with_nearest_centre(self, tmp_path):
+        ds = self._dataset(tmp_path, n_lat=8, n_lon=12, patch=8, stride=4, n_time=1)
+        # Column starts 0 and 4: columns 0-5 go to the first patch, 6-11 to the second
+        first = ds[ds.indices.index((0, 0, 0))][3].numpy()
+        second = ds[ds.indices.index((0, 0, 4))][3].numpy()
+        assert first[:, :6].all() and not first[:, 6:].any()
+        assert second[:, 2:].all() and not second[:, :2].any()
+
+    def test_training_crops_score_all_labelled_pixels(self, tmp_path):
+        ds = self._dataset(tmp_path, n_lat=20, n_lon=27, patch=8, stride=5)
+        loader = torch.utils.data.DataLoader(ds, batch_size=4)
+        with training_patch_origins(loader):
+            assert ds.random_origins
+            for k, (_, i, j) in enumerate(ds.indices):
+                rows = np.arange(i, i + 8)
+                cols = np.arange(j, j + 8)
+                n_inside = ((rows >= 0) & (rows < 20)).sum() * (
+                    (cols >= 0) & (cols < 27)
+                ).sum()
+                assert ds[k][3].sum() == n_inside
+        assert not ds.random_origins
+        assert not all(ds[k][3].all() for k in range(len(ds)))
+
+    def test_grid_restored_after_training_raises(self, tmp_path):
+        ds = self._dataset(tmp_path, n_lat=20, n_lon=27, patch=8, stride=5)
+        loader = torch.utils.data.DataLoader(ds, batch_size=4)
+        with pytest.raises(RuntimeError):
+            with training_patch_origins(loader):
+                raise RuntimeError
+        assert not ds.random_origins
+
+
+# ── padded training crops ────────────────────────────────────────────────────
+
+
+class TestCrop:
+    def test_inside_returns_view(self):
+        a = np.arange(30).reshape(5, 6)
+        out = _crop(a, 1, 2, 3, -1)
+        np.testing.assert_array_equal(out, a[1:4, 2:5])
+        assert np.shares_memory(out, a)
+
+    def test_off_edges_filled(self):
+        a = np.arange(30).reshape(5, 6)
+        out = _crop(a, -1, 4, 3, -1)
+        expected = np.array([[-1, -1, -1], [4, 5, -1], [10, 11, -1]])
+        np.testing.assert_array_equal(out, expected)
+
+    def test_leading_axes_kept(self):
+        a = np.ones((2, 5, 6))
+        assert _crop(a, -2, -2, 4, 0).shape == (2, 4, 4)
+
+
+class TestPaddedTrainingCrops:
+    H, W, P = 10, 12, 4
+
+    def _dataset(self, tmp_path, n_time=4, region=None):
+        path = tmp_path / "mask.npy"
+        np.save(path, np.ones((self.H, self.W), dtype=bool))
+        ds = StationPatchDataset(
+            make_dataarray(n_time=n_time, n_lat=self.H, n_lon=self.W),
+            input_mask_path=str(path),
+            output_mask_path=str(path),
+            patch_size=self.P,
+            stride=self.P,
+        )
+        if region is not None:
+            rpath = tmp_path / "region.npy"
+            np.save(rpath, region)
+            ds = ds.with_output_region(str(rpath))
+        return ds
+
+    def _coverage(self, ds, epochs):
+        loader = torch.utils.data.DataLoader(ds, batch_size=8)
+        counts = np.zeros((self.H, self.W))
+        for _ in range(epochs):
+            with training_patch_origins(loader):
+                for k, (_, i, j) in enumerate(ds.indices):
+                    scored = ds[k][3].numpy()
+                    rows = np.arange(i, i + self.P)
+                    cols = np.arange(j, j + self.P)
+                    keep_r = (rows >= 0) & (rows < self.H)
+                    keep_c = (cols >= 0) & (cols < self.W)
+                    counts[np.ix_(rows[keep_r], cols[keep_c])] += scored[
+                        np.ix_(keep_r, keep_c)
+                    ]
+        return counts
+
+    def test_origins_span_padded_range(self, tmp_path):
+        torch.manual_seed(0)
+        ds = self._dataset(tmp_path)
+        loader = torch.utils.data.DataLoader(ds, batch_size=8)
+        rows, cols = set(), set()
+        for _ in range(100):
+            with training_patch_origins(loader):
+                rows.update(i for _, i, _ in ds.indices)
+                cols.update(j for _, _, j in ds.indices)
+        assert rows == set(range(1 - self.P, self.H))
+        assert cols == set(range(1 - self.P, self.W))
+
+    def test_edges_trained_as_often_as_centre(self, tmp_path):
+        torch.manual_seed(0)
+        counts = self._coverage(self._dataset(tmp_path), epochs=400)
+        corner, centre = counts[0, 0], counts[self.H // 2, self.W // 2]
+        assert corner == pytest.approx(centre, rel=0.25)
+        assert counts.max() / counts.min() < 1.6
+
+    def test_off_domain_cells_are_empty(self, tmp_path):
+        ds = self._dataset(tmp_path, n_time=1)
+        ds.random_origins = True
+        ds.indices = [(0, -2, self.W - 1)]
+        sparse_in, target, input_mask, output_mask = ds[0]
+        inside = np.zeros((self.P, self.P), dtype=bool)
+        inside[2:, :1] = True
+        np.testing.assert_array_equal(output_mask.bool().numpy(), inside)
+        np.testing.assert_array_equal(input_mask.bool().numpy(), inside)
+        assert torch.all(sparse_in[:, ~torch.from_numpy(inside)] == 0)
+        assert torch.all(target[0, ~torch.from_numpy(inside)] == -1)
+        torch.testing.assert_close(
+            target[0, 2:, 0], torch.from_numpy(ds.data[0, 0, :2, self.W - 1])
+        )
+
+    def test_random_sparsity_masks_stay_on_domain(self):
+        ds = StationPatchDataset(
+            make_dataarray(n_time=1, n_lat=self.H, n_lon=self.W),
+            input_sparsity=1.0,
+            output_sparsity=1.0,
+            patch_size=self.P,
+            stride=self.P,
+        )
+        ds.random_origins = True
+        ds.indices = [(0, -3, -3)]
+        _, _, input_mask, output_mask = ds[0]
+        assert input_mask.sum() == 1 and output_mask.sum() == 1
+
+    def test_region_client_covers_region_cells_equally(self, tmp_path):
+        torch.manual_seed(0)
+        region = np.zeros((self.H, self.W), dtype=bool)
+        region[:3, :3] = True  # in the corner of the domain
+        ds = self._dataset(tmp_path, region=region)
+        assert (ds.allowed_origins < 0).any()
+        counts = self._coverage(ds, epochs=400)[region]
+        assert counts.min() > 0
+        assert counts.max() / counts.min() < 1.3

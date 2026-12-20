@@ -194,8 +194,10 @@ def pretrain(
     val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False)
 
     history: Dict[str, List[float]] = {"train_loss": [], "val_mse": [], "val_rmse": []}
+    # One optimizer for the whole run, so Adam's state carries across epochs
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     for epoch in range(cfg.epochs):
-        loss = train_sparse_pixel(model, train_loader, epochs=1, lr=cfg.lr)
+        loss = train_sparse_pixel(model, train_loader, optimizer=optimizer)
         val = evaluate_sparse_pixel(model, val_loader)
         history["train_loss"].append(loss)
         history["val_mse"].append(val["mse"])

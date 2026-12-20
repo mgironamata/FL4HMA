@@ -184,12 +184,22 @@ class StationPatchDataset(Dataset):
 
         self.channels, self.time_len, self.lat_len, self.lon_len = self.data.shape
 
-        # Precompute patch indices
-        self.indices = []
-        for t in range(self.time_len):
-            for i in range(0, self.lat_len - patch_size + 1, stride):
-                for j in range(0, self.lon_len - patch_size + 1, stride):
-                    self.indices.append((t, i, j))
+        # Fixed patch grid, with a last patch flush with each far edge so the
+        # whole domain is covered whatever the stride.
+        row_starts = _patch_starts(self.lat_len, patch_size, stride)
+        col_starts = _patch_starts(self.lon_len, patch_size, stride)
+        self.indices = [
+            (t, i, j)
+            for t in range(self.time_len)
+            for i in row_starts
+            for j in col_starts
+        ]
+        # Where grid patches overlap, each pixel is scored by one patch only
+        # (the one whose centre is nearest), so metrics count it once.
+        self._row_owned = _owned_positions(row_starts, patch_size, self.lat_len)
+        self._col_owned = _owned_positions(col_starts, patch_size, self.lon_len)
+        # True while training_patch_origins has replaced the grid by random crops
+        self.random_origins = False
 
         # Training crop origins; None = anywhere (see with_output_region)
         self.allowed_origins: Optional[np.ndarray] = None
@@ -222,34 +232,37 @@ class StationPatchDataset(Dataset):
         t, i, j = self.indices[idx]
         ps = self.patch_size
 
-        patch = self.data[:, t, i : i + ps, j : j + ps]
-        patch = torch.tensor(patch, dtype=self.dtype)
+        # Training crops may hang off the domain (see training_patch_origins);
+        # off-domain cells are zero, never stations and never labelled.
+        patch = torch.tensor(_crop(self.data[:, t], i, j, ps, 0.0), dtype=self.dtype)
+        inside = torch.from_numpy(_inside(i, j, ps, self.lat_len, self.lon_len))
 
         np.random.seed(idx)
 
         # Input mask
         if hasattr(self, "station_mask"):
-            if self.station_mask.ndim == 2:
-                input_mask = torch.tensor(
-                    self.station_mask[i : i + ps, j : j + ps],
-                    dtype=torch.bool,
-                )
-            else:
-                input_mask = torch.tensor(
-                    self.station_mask[t, i : i + ps, j : j + ps],
-                    dtype=torch.bool,
-                )
+            stations = (
+                self.station_mask
+                if self.station_mask.ndim == 2
+                else self.station_mask[t]
+            )
+            input_mask = torch.tensor(_crop(stations, i, j, ps, 0), dtype=torch.bool)
         else:
             input_mask = torch.rand(ps, ps) < self.input_sparsity
+        input_mask &= inside
 
         # Output mask
         if hasattr(self, "output_mask"):
             output_mask = torch.tensor(
-                self.output_mask[i : i + ps, j : j + ps],
-                dtype=torch.bool,
+                _crop(self.output_mask, i, j, ps, 0), dtype=torch.bool
             )
         else:
             output_mask = torch.rand(ps, ps) < self.output_sparsity
+        output_mask &= inside
+
+        # On the fixed grid, score each pixel in one patch only
+        if not self.random_origins:
+            output_mask &= self._owned_mask(i, j)
 
         # Apply input mask (zero out missing pixels in channel 0)
         sparse_input = patch.clone()
@@ -260,6 +273,22 @@ class StationPatchDataset(Dataset):
         sparse_target[0, ~output_mask] = -1.0
 
         return sparse_input, sparse_target, input_mask.float(), output_mask.float()
+
+    def _owned_mask(self, i: int, j: int) -> torch.Tensor:
+        """Pixels of the grid patch at ``(i, j)`` that this patch scores.
+
+        Args:
+            i: Patch row origin, a fixed-grid start.
+            j: Patch column origin, a fixed-grid start.
+
+        Returns:
+            Boolean ``(patch_size, patch_size)`` mask; all True for an origin
+            that is not on the grid.
+        """
+        ps = self.patch_size
+        rows = self._row_owned.get(i, np.ones(ps, dtype=bool))
+        cols = self._col_owned.get(j, np.ones(ps, dtype=bool))
+        return torch.from_numpy(np.outer(rows, cols))
 
     def denormalise(self, pred: torch.Tensor, channel: int = 0) -> torch.Tensor:
         """Invert z-score (and log transform if applied) for model predictions.
@@ -304,10 +333,12 @@ class StationPatchDataset(Dataset):
 
         Used for federated clients that hold data only for their own region
         (e.g. a country): the loss mask becomes ``region & output_mask``, the
-        fixed evaluation grid keeps only patches with at least one labelled
-        pixel, and :func:`training_patch_origins` draws training crops only
-        from origins whose patch overlaps the region. Data and input mask are
-        shared by reference.
+        fixed evaluation grid keeps only patches that score at least one
+        labelled pixel (see :meth:`_owned_mask`), and
+        :func:`training_patch_origins` draws training crops only from (padded)
+        origins whose patch overlaps the region, so every region cell is
+        trained on equally often. Data and input mask are shared by
+        reference.
 
         Args:
             region_mask_path: Path to a 2D ``(lat, lon)`` ``.npy`` mask.
@@ -331,11 +362,23 @@ class StationPatchDataset(Dataset):
         output_mask = (region & self.output_mask.astype(bool)).astype(
             self.output_mask.dtype
         )
-        touches = _patch_overlap(output_mask.astype(bool), self.patch_size)
         derived = copy.copy(self)
         derived.output_mask = output_mask
-        derived.indices = [(t, i, j) for t, i, j in self.indices if touches[i, j]]
-        derived.allowed_origins = np.argwhere(touches)
+        labelled = output_mask.astype(bool)
+        ps = self.patch_size
+        scores = {
+            (i, j): bool(
+                (
+                    labelled[i : i + ps, j : j + ps] & self._owned_mask(i, j).numpy()
+                ).any()
+            )
+            for i, j in {(i, j) for _, i, j in self.indices}
+        }
+        derived.indices = [(t, i, j) for t, i, j in self.indices if scores[(i, j)]]
+        # Padded training origins (as in training_patch_origins) touching the region
+        pad = ps - 1
+        touches = _patch_overlap(np.pad(labelled, pad), ps)
+        derived.allowed_origins = np.argwhere(touches) - pad
         return derived
 
     def _load_input_mask(self, input_mask_path: str) -> np.ndarray:
@@ -368,6 +411,85 @@ class StationPatchDataset(Dataset):
         return np.concatenate(daily_mask, axis=0)
 
 
+def _crop(array: np.ndarray, i: int, j: int, size: int, fill) -> np.ndarray:
+    """Crop the last two axes at origin ``(i, j)``, filling cells off the array.
+
+    Args:
+        array: Array whose last two axes are ``(lat, lon)``.
+        i: Row origin; may be negative or run past the far edge.
+        j: Column origin; same.
+        size: Crop edge length.
+        fill: Value for cells outside ``array``.
+
+    Returns:
+        Array of shape ``array.shape[:-2] + (size, size)``; a view when the
+        crop lies inside ``array``.
+    """
+    h, w = array.shape[-2:]
+    if i >= 0 and j >= 0 and i + size <= h and j + size <= w:
+        return array[..., i : i + size, j : j + size]
+    out = np.full(array.shape[:-2] + (size, size), fill, dtype=array.dtype)
+    r0, r1 = max(i, 0), min(i + size, h)
+    c0, c1 = max(j, 0), min(j + size, w)
+    if r0 < r1 and c0 < c1:
+        out[..., r0 - i : r1 - i, c0 - j : c1 - j] = array[..., r0:r1, c0:c1]
+    return out
+
+
+def _inside(i: int, j: int, size: int, height: int, width: int) -> np.ndarray:
+    """Boolean ``(size, size)`` mask of the crop's cells that lie in the domain."""
+    rows = np.arange(i, i + size)
+    cols = np.arange(j, j + size)
+    return ((rows >= 0) & (rows < height))[:, None] & ((cols >= 0) & (cols < width))
+
+
+def _patch_starts(length: int, patch_size: int, stride: int) -> list:
+    """Patch origins along one axis, the last one flush with the far edge.
+
+    Args:
+        length: Axis length in pixels.
+        patch_size: Patch edge length.
+        stride: Spacing between origins.
+
+    Returns:
+        Ascending origins covering ``[0, length)``; empty if the axis is
+        shorter than a patch.
+    """
+    last = length - patch_size
+    if last < 0:
+        return []
+    starts = list(range(0, last + 1, stride))
+    if starts[-1] != last:
+        starts.append(last)
+    return starts
+
+
+def _owned_positions(
+    starts: list, patch_size: int, length: int
+) -> Dict[int, np.ndarray]:
+    """Positions each patch scores, so every position is scored exactly once.
+
+    A position belongs to the covering patch whose centre is nearest (ties go
+    to the earlier patch), where the prediction has the most context.
+
+    Args:
+        starts: Patch origins along the axis, from :func:`_patch_starts`.
+        patch_size: Patch edge length.
+        length: Axis length in pixels.
+
+    Returns:
+        ``{start: bool array of shape (patch_size,)}``.
+    """
+    if not starts:
+        return {}
+    origins = np.asarray(starts)
+    pos = np.arange(length)[:, None]
+    covers = (pos >= origins) & (pos < origins + patch_size)
+    dist = np.where(covers, np.abs(pos - (origins + (patch_size - 1) / 2)), np.inf)
+    owner = np.argmin(dist, axis=1)
+    return {s: owner[s : s + patch_size] == k for k, s in enumerate(starts)}
+
+
 def _patch_overlap(mask: np.ndarray, patch_size: int) -> np.ndarray:
     """For every valid patch origin ``(i, j)``, whether the patch touches ``mask``.
 
@@ -388,8 +510,17 @@ def _patch_overlap(mask: np.ndarray, patch_size: int) -> np.ndarray:
 def training_patch_origins(loader: DataLoader) -> Iterator[None]:
     """Temporarily sample fresh uniform crop origins for one training epoch.
 
+    Origins range over ``[1 - patch_size, length - 1]`` on each axis, so crops
+    may hang off the domain (off-domain cells have zero input and no label).
+    Every cell is then covered by the same number of origins and is trained
+    on equally often, edges included; crops kept inside the domain would see
+    an edge cell up to ``patch_size`` times less often per axis. Region
+    clients draw from their padded ``allowed_origins`` instead.
+
     Time indices and sample counts are preserved. All channels and masks use
-    the same crop through the dataset's existing item extraction. The fixed
+    the same crop through the dataset's existing item extraction, and the loss
+    covers every labelled pixel of the crop (the fixed grid instead scores
+    each pixel in one patch only). The fixed
     evaluation grid is restored on exit, including when training raises.
 
     Args:
@@ -423,16 +554,22 @@ def training_patch_origins(loader: DataLoader) -> Iterator[None]:
             allowed[pick, 1]
         )
     else:
-        rows = torch.randint(dataset.lat_len - dataset.patch_size + 1, (len(original),))
-        cols = torch.randint(dataset.lon_len - dataset.patch_size + 1, (len(original),))
+        # Padded origins: a crop may hang up to patch_size - 1 cells off each
+        # edge, so every cell is covered by the same number of origins.
+        low = 1 - dataset.patch_size
+        rows = torch.randint(low, dataset.lat_len, (len(original),))
+        cols = torch.randint(low, dataset.lon_len, (len(original),))
     dataset.indices = [
         (time, row, col)
         for (time, _, _), row, col in zip(original, rows.tolist(), cols.tolist())
     ]
+    # Random crops are scored on every labelled pixel, not one owner per pixel
+    dataset.random_origins = True
     try:
         yield
     finally:
         dataset.indices = original
+        dataset.random_origins = False
 
 
 def build_country_datasets(

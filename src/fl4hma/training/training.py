@@ -40,6 +40,7 @@ def train_sparse_pixel(
     epochs: int = 1,
     lr: float = 0.001,
     proximal_mu: float = 0.0,
+    optimizer: Optional[optim.Optimizer] = None,
 ) -> float:
     """Train U-Net on sparse pixel data with fresh crop origins each epoch.
 
@@ -52,10 +53,14 @@ def train_sparse_pixel(
         loader: Loader yielding ``(sparse_in, sparse_tgt, input_mask,
             output_mask)``.
         epochs: Number of passes over ``loader``.
-        lr: Adam learning rate.
+        lr: Adam learning rate. Ignored when ``optimizer`` is given.
         proximal_mu: FedProx weight. If > 0, adds
             ``proximal_mu / 2 * ||w - w_0||^2`` to the loss, where ``w_0`` are
             the trainable parameters at the start of this call.
+        optimizer: Optimizer over ``model``'s parameters to continue with.
+            Pass the same one to every call of an epoch loop so its state
+            (e.g. Adam moments) carries over between epochs. If None, a fresh
+            Adam optimizer is created, as federated clients do each round.
 
     Returns:
         Mean data loss over batches, excluding the proximal term.
@@ -68,7 +73,8 @@ def train_sparse_pixel(
     device = _get_device()
     model.to(device)
     model.train()
-    optimizer = optim.Adam(model.parameters(), lr=lr)
+    if optimizer is None:
+        optimizer = optim.Adam(model.parameters(), lr=lr)
     trainable = [p for p in model.parameters() if p.requires_grad]
     global_params = [p.detach().clone() for p in trainable]
 

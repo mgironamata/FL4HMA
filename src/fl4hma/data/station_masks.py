@@ -97,6 +97,52 @@ def _load_ltm_stations(ltm_path: str) -> pd.DataFrame:
     return df[["name", "lat", "lon", "start", "end", "country"]]
 
 
+def assign_countries_by_boundary(
+    df: pd.DataFrame,
+    boundary_masks: Dict[str, np.ndarray],
+    lon_slice: Tuple[float, float] = (60, 105),
+    lat_slice: Tuple[float, float] = (20, 40),
+    res: float = 0.25,
+) -> pd.DataFrame:
+    """Give stations without a country the country whose boundary contains them.
+
+    Used for LTM research stations, which carry no country code. A station is
+    assigned to the country whose 2-D boundary mask (lat × lon, row 0 at the
+    southern edge, on the same grid as the station masks) covers its cell.
+    Stations outside every boundary keep no country, so they only enter the
+    centralised mask.
+
+    Args:
+        df: Stations with ``lat``, ``lon`` and ``country`` columns.
+        boundary_masks: Country name → 2-D boundary mask.
+        lon_slice: Longitude extent of the grid.
+        lat_slice: Latitude extent of the grid.
+        res: Grid resolution in degrees.
+
+    Returns:
+        A copy of ``df`` with the missing countries filled where possible.
+    """
+    out = df.copy()
+    rows = np.floor((out["lat"].to_numpy() - lat_slice[0]) / res).astype(int)
+    cols = np.floor((out["lon"].to_numpy() - lon_slice[0]) / res).astype(int)
+    for index, (row, col) in enumerate(zip(rows, cols)):
+        if pd.notna(out["country"].iloc[index]):
+            continue
+        owners = [
+            name
+            for name, mask in boundary_masks.items()
+            if 0 <= row < mask.shape[0] and 0 <= col < mask.shape[1] and mask[row, col]
+        ]
+        if len(owners) > 1:
+            raise ValueError(
+                f"Station at ({out['lat'].iloc[index]}, {out['lon'].iloc[index]}) "
+                f"lies in several boundaries: {owners}"
+            )
+        if owners:
+            out.iloc[index, out.columns.get_loc("country")] = owners[0]
+    return out
+
+
 def generate_static_station_masks(
     ghcn_stations_path: str,
     output_mask: np.ndarray,
@@ -177,6 +223,8 @@ def generate_nonstationary_station_masks(
     res: float = 0.25,
     ltm_path: Optional[str] = None,
     out_dir: Optional[str] = None,
+    ltm_boundary_masks: Optional[Dict[str, np.ndarray]] = None,
+    ltm_all_countries: bool = False,
 ) -> Dict[str, np.ndarray]:
     """Generate nonstationary 3-D masks (year × lat × lon) from GHCN inventory.
 
@@ -197,6 +245,13 @@ def generate_nonstationary_station_masks(
         ltm_path: Optional path to LTM_HKH.csv research stations.
             These are assumed present in all years.
         out_dir: If given, save masks here.
+        ltm_boundary_masks: Optional country name → 2-D boundary mask. When
+            given, each LTM station joins the mask of the country whose
+            boundary contains it; otherwise LTM stations only enter the
+            centralised mask.
+        ltm_all_countries: If True, every LTM station (public research data)
+            is added to the mask of every country. Cannot be combined with
+            ``ltm_boundary_masks``.
 
     Returns:
         Dict mapping mask name → 3-D int array (year × lat × lon).
@@ -225,8 +280,15 @@ def generate_nonstationary_station_masks(
     ]
 
     # Add LTM research stations using their actual temporal coverage
+    if ltm_boundary_masks is not None and ltm_all_countries:
+        raise ValueError("Use either ltm_boundary_masks or ltm_all_countries")
+    ltm_expanded = None
     if ltm_path is not None:
         ltm_df = _load_ltm_stations(ltm_path)
+        if ltm_boundary_masks is not None:
+            ltm_df = assign_countries_by_boundary(
+                ltm_df, ltm_boundary_masks, lon_slice, lat_slice, res
+            )
         ltm_rows = []
         for _, row in ltm_df.iterrows():
             start = int(row["start"])
@@ -266,6 +328,11 @@ def generate_nonstationary_station_masks(
     # Per-country
     for country in var_df["country"].dropna().unique():
         masks[country] = _make_3d_mask(var_df[var_df["country"] == country])
+    if ltm_all_countries and ltm_expanded is not None:
+        ltm_mask = _make_3d_mask(ltm_expanded)
+        for country in masks:
+            if country != "centralised":
+                masks[country] = masks[country] | ltm_mask
 
     if out_dir is not None:
         var_label = variable.lower()

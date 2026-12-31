@@ -151,3 +151,72 @@ class TestRunRaySimulation:
         )
         assert sorted(m["n"] for _, m in seen) == [2, 2]
         assert history is not None
+
+
+class TestCaptureFinalUpdates:
+    def _fit_res(self, value, name):
+        from flwr.common import Code, FitRes, Status, ndarrays_to_parameters
+
+        return FitRes(
+            status=Status(code=Code.OK, message=""),
+            parameters=ndarrays_to_parameters([np.full(2, value)]),
+            num_examples=1,
+            metrics={"client": name} if name else {},
+        )
+
+    def test_keeps_last_round_clients_and_round_start_global(self):
+        from flwr.common import ndarrays_to_parameters
+
+        from fl4hma.federation.simulation import capture_final_updates
+
+        strategy = FedAvg()
+        updates = capture_final_updates(strategy)
+        for rnd, base in ((1, 0.0), (2, 10.0)):
+            strategy.configure_fit(
+                rnd, ndarrays_to_parameters([np.full(2, base)]), _NoClients()
+            )
+            strategy.aggregate_fit(
+                rnd,
+                [
+                    (None, self._fit_res(base + 1, "a")),
+                    (None, self._fit_res(base + 2, "b")),
+                ],
+                [],
+            )
+        np.testing.assert_array_equal(updates.global_before[0], [10.0, 10.0])
+        assert set(updates.clients) == {"a", "b"}
+        np.testing.assert_array_equal(updates.clients["b"][0], [12.0, 12.0])
+        assert updates.round == 2
+
+    def test_aggregation_unchanged(self):
+        from flwr.common import parameters_to_ndarrays
+
+        from fl4hma.federation.simulation import capture_final_updates
+
+        results = [(None, self._fit_res(1.0, "a")), (None, self._fit_res(3.0, "b"))]
+        plain, _ = FedAvg().aggregate_fit(1, results, [])
+        strategy = FedAvg()
+        capture_final_updates(strategy)
+        wrapped, _ = strategy.aggregate_fit(1, results, [])
+        np.testing.assert_array_equal(
+            parameters_to_ndarrays(wrapped)[0], parameters_to_ndarrays(plain)[0]
+        )
+
+    def test_rejects_unnamed_clients(self):
+        from fl4hma.federation.simulation import capture_final_updates
+
+        strategy = FedAvg()
+        capture_final_updates(strategy)
+        with pytest.raises(ValueError, match="client"):
+            strategy.aggregate_fit(1, [(None, self._fit_res(1.0, None))], [])
+
+
+class _NoClients:
+    def num_available(self):
+        return 0
+
+    def wait_for(self, num_clients, timeout=None):
+        return False
+
+    def sample(self, num_clients, min_num_clients=None, criterion=None):
+        return []

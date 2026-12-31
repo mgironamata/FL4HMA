@@ -134,6 +134,7 @@ def run_centralised(
     use_attention: bool = True,
     output_activation: Optional[str] = None,
     initial_parameters: Optional[List[np.ndarray]] = None,
+    output_region_path: Optional[str] = None,
 ) -> Dict:
     """Train a single model on all data (centralised baseline).
 
@@ -141,6 +142,13 @@ def run_centralised(
     :func:`~fl4hma.training.training.get_parameters` order) replace the
     random initialisation; they must match the UNet built from the other
     arguments.
+
+    ``output_region_path`` (a 2D ``(lat, lon)`` ``.npy`` mask, e.g. a country
+    boundary mask) restricts training and test to one region, as for a
+    federated client with ``client_output_masks``: the loss is on
+    ``region & output_mask`` and training crops overlap the region (see
+    :meth:`~fl4hma.data.torch_dataset.StationPatchDataset.with_output_region`).
+    Normalisation still uses the statistics of the whole training domain.
 
     Returns dict with ``model``, ``train_losses``, ``test_metrics``.
     """
@@ -161,6 +169,11 @@ def run_centralised(
         stride=stride,
         norm_stats=train_ds.norm_stats,
     )
+    if output_region_path is not None:
+        train_ds = train_ds.with_output_region(output_region_path)
+        test_ds = test_ds.with_output_region(output_region_path)
+        if len(train_ds) == 0:
+            raise ValueError(f"No labelled pixel in region {output_region_path}")
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
 
@@ -230,6 +243,7 @@ def run_federated(
     aggregation: Optional[AggregationConfig] = None,
     initial_parameters: Optional[List[np.ndarray]] = None,
     client_output_masks: Optional[Dict[str, str]] = None,
+    exclude_years: Optional[List[int]] = None,
 ) -> Dict:
     """Run Flower simulation with per-country clients.
 
@@ -265,6 +279,9 @@ def run_federated(
         output mask), as a client only holds data for its own territory.
         Clients whose region has no labelled pixel are dropped. Server
         evaluation still uses the full output mask.
+    exclude_years : list of int or None
+        Training years left out of every client's data, e.g. as non-member
+        days for privacy attacks.
 
     Returns
     -------
@@ -286,6 +303,11 @@ def run_federated(
         client_output_masks=client_output_masks,
         norm_stats=norm_stats,
     )
+    if exclude_years:
+        client_datasets = {
+            name: ds.without_years(exclude_years)
+            for name, ds in client_datasets.items()
+        }
     dropped_clients = [name for name, ds in client_datasets.items() if len(ds) == 0]
     for name in dropped_clients:
         print(f"  Dropping client '{name}': no labelled pixel in its region")
@@ -417,5 +439,6 @@ def run_federated(
             "pretrained_init": initial_parameters is not None,
             "client_output_masks": client_output_masks is not None,
             "dropped_clients": dropped_clients,
+            "exclude_years": list(exclude_years or []),
         },
     }

@@ -1,7 +1,7 @@
 import copy
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterable, Iterator, Optional
 
 import numpy as np
 import torch
@@ -143,6 +143,8 @@ class StationPatchDataset(Dataset):
         years = dataarray.time.dt.year
         self.start_year = int(years.min().item())
         self.end_year = int(years.max().item())
+        # Year of each time index, so training days can be filtered by year
+        self.time_years = years.values.astype(int)
         self.patch_size = patch_size
         self.stride = stride
         self.dtype = dtype
@@ -326,6 +328,35 @@ class StationPatchDataset(Dataset):
         derived = copy.copy(self)
         derived.__dict__.pop("input_sparsity", None)
         derived.station_mask = self._load_input_mask(input_mask_path)
+        return derived
+
+    def without_years(self, years: Iterable[int]) -> "StationPatchDataset":
+        """Return a dataset without the patches of some years.
+
+        The time axis is unchanged, so daily masks expanded from yearly masks
+        stay aligned; only the patch indices of the excluded years are dropped.
+        Arrays and masks are shared with this dataset, which is not modified.
+
+        Args:
+            years: Years to exclude.
+
+        Returns:
+            A shallow copy whose ``indices`` skip every day of ``years``.
+
+        Raises:
+            ValueError: If a year is outside the dataset's period.
+        """
+        years = set(int(y) for y in years)
+        outside = sorted(y for y in years if not self.start_year <= y <= self.end_year)
+        if outside:
+            raise ValueError(
+                f"years {outside} are outside the dataset period "
+                f"{self.start_year}-{self.end_year}"
+            )
+        derived = copy.copy(self)
+        derived.indices = [
+            (t, i, j) for t, i, j in self.indices if self.time_years[t] not in years
+        ]
         return derived
 
     def with_output_region(self, region_mask_path: str) -> "StationPatchDataset":

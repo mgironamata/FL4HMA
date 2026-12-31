@@ -52,6 +52,8 @@ def test_run_federated_updates_global_model(tmp_path, monkeypatch, aggregation):
 
     losses = result["losses"]
     assert len(losses) == 3
+    assert set(result["client_parameters"]) == {"a", "b"}
+    assert result["global_parameters_before_final_round"]
     assert losses[1] != losses[0]
     expected = (aggregation or AggregationConfig()).model_dump()
     assert result["config"]["aggregation"] == expected
@@ -234,7 +236,7 @@ class TestTestSetScaling:
 
         (test_ds,) = built
         expected = federation.NormStats.from_dataarray(inputs["da_train"])
-        for ds in [test_ds, *seen["clients"]]:
+        for ds in [test_ds, *(client_ds for _, client_ds in seen["clients"])]:
             np.testing.assert_allclose(ds.norm_stats.mean, expected.mean)
             np.testing.assert_allclose(ds.norm_stats.std, expected.std)
 
@@ -262,3 +264,19 @@ def test_run_centralised_keeps_one_optimizer_across_epochs(tmp_path, monkeypatch
     assert optimizers[0] is not None
     assert all(opt is optimizers[0] for opt in optimizers)
     assert optimizers[0].param_groups[0]["lr"] == 0.01
+
+
+def test_run_federated_excludes_years(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_simulation(client_list, build_client, num_rounds, strategy):
+        seen["clients"] = client_list
+        return History()
+
+    monkeypatch.setattr(federation, "run_ray_simulation", fake_simulation)
+    inputs = _tiny_federated_inputs(tmp_path)
+    inputs["da_train"] = make_dataarray(n_time=368, n_lat=32, n_lon=32)
+    result = run_federated(**inputs, exclude_years=[1998])
+    for _, ds in seen["clients"]:
+        assert {t for t, _, _ in ds.indices} == {365, 366, 367}
+    assert result["config"]["exclude_years"] == [1998]

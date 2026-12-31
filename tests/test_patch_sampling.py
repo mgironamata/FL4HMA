@@ -31,7 +31,8 @@ def test_origins_refresh_preserving_budget_and_fixed_grid(tmp_path):
         first = list(ds.indices)
         assert [t for t, _, _ in first] == [t for t, _, _ in original]
         assert len(first) == len(original)
-        assert all(0 <= row <= 4 and 0 <= col <= 5 for _, row, col in first)
+        # Padded origins: crops may hang up to patch_size - 1 cells off an edge
+        assert all(-3 <= row <= 7 and -3 <= col <= 8 for _, row, col in first)
         assert any(row % 2 or col % 2 for _, row, col in first)
     assert ds.indices is original
     with training_patch_origins(loader):
@@ -46,13 +47,21 @@ def test_masks_and_all_channels_use_sampled_origin(tmp_path, daily_mask):
     ds = make_dataset(tmp_path)
     if daily_mask:
         ds.station_mask = np.stack([ds.station_mask, ~ds.station_mask])
+    pad = ((3, 3), (3, 3))
+    data = np.pad(ds.data, ((0, 0), (0, 0), *pad))
+    output_mask = np.pad(ds.output_mask, pad)
+    torch.manual_seed(3)
     with training_patch_origins(DataLoader(ds)):
+        assert any(
+            row < 0 or col < 0 or row > 4 or col > 5 for _, row, col in ds.indices
+        )
         for index, (day, row, col) in enumerate(ds.indices):
             inputs, target, in_mask, out_mask = ds[index]
-            expected = torch.from_numpy(ds.data[:, day, row : row + 4, col : col + 4])
+            r, c = row + 3, col + 3  # origin in the padded arrays
+            expected = torch.from_numpy(data[:, day, r : r + 4, c : c + 4])
             station_mask = ds.station_mask[day] if daily_mask else ds.station_mask
-            mask = torch.from_numpy(station_mask[row : row + 4, col : col + 4])
-            output = torch.from_numpy(ds.output_mask[row : row + 4, col : col + 4])
+            mask = torch.from_numpy(np.pad(station_mask, pad)[r : r + 4, c : c + 4])
+            output = torch.from_numpy(output_mask[r : r + 4, c : c + 4])
             torch.testing.assert_close(inputs[1:], expected[1:])
             torch.testing.assert_close(inputs[0][mask], expected[0][mask])
             assert (inputs[0][~mask] == 0).all()
